@@ -331,6 +331,17 @@ def create_app(settings: DaemonSettings | None = None) -> FastAPI:
 
         app.add_middleware(ApiKeyMiddleware, api_key=resolved_settings.api_key)
 
+    # The two middlewares above only see HTTP; apply the same checks to
+    # WebSocket handshakes.
+    if resolved_settings.api_key or resolved_settings.auth_enabled:
+        from amplifierd.security.middleware import WebSocketAuthMiddleware
+
+        app.add_middleware(
+            WebSocketAuthMiddleware,
+            api_key=resolved_settings.api_key,
+            session_auth=resolved_settings.auth_enabled,
+        )
+
     # Host/Origin validation — always on, added last so it is the outermost
     # layer. The auth middlewares above trust loopback clients, which a DNS
     # rebinding attack turns into an attacker-controlled browser, so this must
