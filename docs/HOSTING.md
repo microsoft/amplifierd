@@ -102,6 +102,13 @@ Control TLS with `AMPLIFIERD_TLS_MODE` or the `--tls` flag.
 | `auto`   |          | Probes for Tailscale certificates first; falls back to a self-signed certificate. Activated automatically when `--host 0.0.0.0` is used. |
 | `manual` |          | User supplies certificate and key files via `AMPLIFIERD_TLS_CERTFILE` and `AMPLIFIERD_TLS_KEYFILE`. |
 
+> **Tailscale Serve needs authentication.** With `auto` or `manual`, amplifierd first tries
+> `tailscale serve`, which publishes the daemon to every device on your tailnet even though it
+> binds to loopback. It only does this when authentication is configured (`--api-key` or
+> `AMPLIFIERD_AUTH_ENABLED=true`) or `--allow-unauthenticated` is passed; otherwise it skips Serve,
+> prints a warning and stays local-only. Requests arriving through Serve are treated as remote
+> (Serve sets `X-Forwarded-For`), so they need the API key or a session, over HTTP and WebSocket.
+
 ### Manual TLS example
 
 ```sh

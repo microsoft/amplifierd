@@ -7,7 +7,7 @@ import ipaddress
 import logging
 
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,14 @@ def is_localhost(host: str | None) -> bool:
         return True
 
 
+def _is_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _resolve_client_ip(
     direct_ip: str | None,
     forwarded_for: str | None,
@@ -46,9 +54,16 @@ def _resolve_client_ip(
 ) -> str | None:
     """Resolve the real client IP, honouring X-Forwarded-For only from trusted proxies.
 
-    Returns the leftmost IP from the X-Forwarded-For header when the direct
-    connection comes from a trusted proxy; otherwise returns the direct IP.
+    When the direct connection comes from a trusted proxy, walks the
+    X-Forwarded-For chain from the right (the entry the proxy itself added) and
+    returns the first address that is not another trusted proxy.  Entries further
+    left were supplied by the client and can be forged, so they are never used.
     An empty ``trusted_proxies`` set means no proxy forwarding is trusted.
+
+    A forwarded request whose direct peer is a loopback address that is *not*
+    trusted (e.g. ``trusted_proxies`` was emptied while a local reverse proxy
+    such as ``tailscale serve`` is running) resolves to ``"0.0.0.0"``: it came
+    through a proxy, so it must not be treated as a local client.
 
     Non-IP values for ``direct_ip`` (e.g. Starlette TestClient's ``"testclient"``)
     are treated as implicitly trusted so that any X-Forwarded-For header they
@@ -56,17 +71,31 @@ def _resolve_client_ip(
     """
     if direct_ip is None:
         return None
-    # Check whether direct_ip is a valid IP address.
-    try:
-        ipaddress.ip_address(direct_ip)
-        is_valid_ip = True
-    except ValueError:
-        is_valid_ip = False
-    # Honour X-Forwarded-For when the direct connection is a trusted proxy
-    # *or* when direct_ip is not a routable IP at all (e.g. test frameworks).
-    if forwarded_for and (not is_valid_ip or direct_ip in trusted_proxies):
-        return forwarded_for.split(",")[0].strip()
+    if not forwarded_for:
+        return direct_ip
+    if not _is_ip(direct_ip) or direct_ip in trusted_proxies:
+        hops = [h.strip() for h in forwarded_for.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if hop not in trusted_proxies:
+                # A forwarded value that is not an IP address can't be trusted
+                # as local; map it to a non-loopback placeholder.
+                return hop if _is_ip(hop) else "0.0.0.0"
+        return hops[0] if hops else direct_ip
+    if ipaddress.ip_address(direct_ip).is_loopback:
+        return "0.0.0.0"
     return direct_ip
+
+
+def _client_ip(conn: HTTPConnection) -> str | None:
+    """Client IP for an HTTP request or WebSocket connection (see ``_resolve_client_ip``)."""
+    direct_ip = conn.client.host if conn.client else None
+    trusted_proxies = getattr(conn.app.state, "trusted_proxies", set())
+    return _resolve_client_ip(direct_ip, conn.headers.get("x-forwarded-for"), trusted_proxies)
+
+
+def _valid_bearer(conn: HTTPConnection, api_key: str) -> bool:
+    auth_header = conn.headers.get("authorization", "")
+    return auth_header.startswith("Bearer ") and hmac.compare_digest(auth_header[7:], api_key)
 
 
 class ApiKeyMiddleware(BaseHTTPMiddleware):
@@ -84,19 +113,13 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
         self.api_key = api_key
 
     async def dispatch(self, request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
-        direct_ip = request.client.host if request.client else None
-        trusted_proxies = getattr(request.app.state, "trusted_proxies", set())
-        forwarded_for = request.headers.get("x-forwarded-for")
-        client_ip = _resolve_client_ip(direct_ip, forwarded_for, trusted_proxies)
+        client_ip = _client_ip(request)
         if is_localhost(client_ip):
             return await call_next(request)
         if request.url.path in _PUBLIC_PATHS:
             return await call_next(request)
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:]
-            if hmac.compare_digest(token, self.api_key):
-                return await call_next(request)
+        if _valid_bearer(request, self.api_key):
+            return await call_next(request)
         logger.warning(
             "Rejected request from %s to %s: missing or invalid API key",
             client_ip,
@@ -120,9 +143,10 @@ class SessionAuthMiddleware(BaseHTTPMiddleware):
     1. Auth paths (/login, /logout, /auth/me, /favicon.svg) -> always pass
     2. Public paths (/health, /info, /docs, /redoc, /openapi.json) -> always pass
     3. Static assets (/static/*) -> always pass
-    4. Valid ``amplifier_session`` cookie -> pass
-    5. HTML-accepting clients -> redirect to /login
-    6. Otherwise -> 401 JSON
+    4. No session verifier registered -> 503 (fail closed)
+    5. Valid ``amplifier_session`` cookie -> pass
+    6. HTML-accepting clients -> redirect to /login
+    7. Otherwise -> 401 JSON
     """
 
     async def dispatch(self, request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
@@ -131,8 +155,7 @@ class SessionAuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         direct_ip = request.client.host if request.client else None
         trusted_proxies = getattr(request.app.state, "trusted_proxies", set())
-        forwarded_for = request.headers.get("x-forwarded-for")
-        client_ip = _resolve_client_ip(direct_ip, forwarded_for, trusted_proxies)
+        client_ip = _client_ip(request)
         if is_localhost(client_ip):
             return await call_next(request)
         trust_proxy_auth = getattr(request.app.state, "trust_proxy_auth", False)
@@ -153,8 +176,18 @@ class SessionAuthMiddleware(BaseHTTPMiddleware):
                     return await call_next(request)
         verify = getattr(request.app.state, "auth_verify_session", None)
         if verify is None:
-            logger.warning("SessionAuthMiddleware active but auth_verify_session not set")
-            return await call_next(request)
+            # Fail closed: auth is enabled but no plugin registered a verifier,
+            # so no remote request can be authenticated.
+            logger.warning(
+                "Rejected request from %s to %s: auth is enabled but no session "
+                "verifier is registered (is the auth plugin installed?)",
+                client_ip,
+                path,
+            )
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Authentication is enabled but not available"},
+            )
         session_token = request.cookies.get(_SESSION_COOKIE)
         if session_token is not None:
             username = verify(session_token)
@@ -167,3 +200,44 @@ class SessionAuthMiddleware(BaseHTTPMiddleware):
 
             return RedirectResponse(url=f"/login?next={quote(path, safe='/')}", status_code=302)
         return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+
+
+class WebSocketAuthMiddleware:
+    """Apply the API key and session checks to WebSocket connections.
+
+    ``ApiKeyMiddleware`` and ``SessionAuthMiddleware`` are ``BaseHTTPMiddleware``
+    subclasses, which only see HTTP requests.  This pure ASGI middleware gives
+    WebSocket handshakes the same rules: local clients pass; remote clients need
+    a valid bearer token when ``api_key`` is set *and* a valid session cookie
+    when ``session_auth`` is on.  Rejected handshakes are closed with 1008
+    before they are accepted.
+    """
+
+    def __init__(self, app, api_key: str | None = None, session_auth: bool = False) -> None:  # type: ignore[no-untyped-def]
+        self.app = app
+        self.api_key = api_key
+        self.session_auth = session_auth
+
+    async def __call__(self, scope, receive, send) -> None:  # type: ignore[no-untyped-def]
+        if scope["type"] != "websocket":
+            await self.app(scope, receive, send)
+            return
+        conn = HTTPConnection(scope)
+        client_ip = _client_ip(conn)
+        if is_localhost(client_ip) or self._authorized(conn):
+            await self.app(scope, receive, send)
+            return
+        logger.warning("Rejected WebSocket from %s to %s", client_ip, conn.url.path)
+        await send({"type": "websocket.close", "code": 1008})
+
+    def _authorized(self, conn: HTTPConnection) -> bool:
+        if not (self.api_key or self.session_auth):
+            return False
+        if self.api_key and not _valid_bearer(conn, self.api_key):
+            return False
+        if self.session_auth:
+            verify = getattr(conn.app.state, "auth_verify_session", None)
+            token = conn.cookies.get(_SESSION_COOKIE)
+            if verify is None or token is None or verify(token) is None:
+                return False
+        return True

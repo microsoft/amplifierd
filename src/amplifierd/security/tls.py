@@ -35,6 +35,10 @@ def resolve_tls(settings: DaemonSettings, port: int) -> dict[str, Any]:
 
     ``off``
         Returns ``{}``.
+    Tailscale serve is only started when authentication is configured
+    (``api_key`` or ``auth_enabled``) or ``allow_unauthenticated_network`` is
+    set; otherwise the daemon stays loopback-only and certs are resolved below.
+
     ``auto``
         Probes Tailscale serve first.  If unavailable, tries
         ``tailscale cert`` then falls back to self-signed.
@@ -44,8 +48,25 @@ def resolve_tls(settings: DaemonSettings, port: int) -> dict[str, Any]:
     if settings.tls_mode == "off":
         return {}
 
-    # Phase 1: Tailscale serve probe (must be first — determines TLS strategy)
-    ts_url = tailscale.start_serve(port)
+    # Phase 1: Tailscale serve probe (must be first — determines TLS strategy).
+    # ``tailscale serve`` publishes the loopback-bound daemon to every peer on
+    # the tailnet, so it is a network exposure like a non-loopback bind: only
+    # start it when authentication is configured (or explicitly waived).
+    from amplifierd.config import network_exposure_allowed
+
+    exposure_allowed = network_exposure_allowed(settings)
+    ts_url = tailscale.start_serve(port) if exposure_allowed else None
+    if not exposure_allowed:
+        logger.warning("Not starting tailscale serve: no authentication configured")
+        click.echo(
+            click.style(
+                "  ⚠ Not starting Tailscale HTTPS: it would expose amplifierd to your "
+                "tailnet without authentication. Set --api-key (or AMPLIFIERD_API_KEY) or "
+                "AMPLIFIERD_AUTH_ENABLED=true, or pass --allow-unauthenticated.",
+                fg="yellow",
+                bold=True,
+            )
+        )
     if ts_url:
         atexit.register(tailscale.stop_serve)
         click.echo(click.style(f"  \u2713 HTTPS via Tailscale: {ts_url}", fg="green"))

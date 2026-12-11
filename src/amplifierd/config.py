@@ -161,8 +161,11 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def network_exposure_allowed(settings: DaemonSettings) -> bool:
+    """Whether amplifierd may serve network clients: auth is configured, or explicitly waived."""
+    return bool(settings.api_key or settings.auth_enabled or settings.allow_unauthenticated_network)
+
+
 def unauthenticated_network_bind(settings: DaemonSettings, host: str) -> bool:
     """Whether listening on *host* would serve network clients without authentication."""
-    if is_loopback_host(host) or settings.allow_unauthenticated_network:
-        return False
-    return not (settings.api_key or settings.auth_enabled)
+    return not is_loopback_host(host) and not network_exposure_allowed(settings)

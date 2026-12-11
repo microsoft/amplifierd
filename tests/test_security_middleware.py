@@ -120,11 +120,34 @@ class TestResolveClientIp:
             _resolve_client_ip("127.0.0.1", "203.0.113.50", {"127.0.0.1", "::1"}) == "203.0.113.50"
         )
 
-    def test_trusted_proxy_uses_leftmost_ip(self):
+    def test_trusted_proxy_uses_rightmost_untrusted_ip(self):
+        # The proxy appends the address it saw; anything to its left came from
+        # the client and can be forged.
         assert (
             _resolve_client_ip("127.0.0.1", "203.0.113.50, 10.0.0.1", {"127.0.0.1", "::1"})
-            == "203.0.113.50"
+            == "10.0.0.1"
         )
+
+    def test_forged_leftmost_localhost_is_ignored(self):
+        assert (
+            _resolve_client_ip("127.0.0.1", "127.0.0.1, 100.64.0.7", {"127.0.0.1", "::1"})
+            == "100.64.0.7"
+        )
+
+    def test_skips_trusted_hops_from_the_right(self):
+        assert (
+            _resolve_client_ip(
+                "127.0.0.1", "100.64.0.7, 10.0.0.2", {"127.0.0.1", "::1", "10.0.0.2"}
+            )
+            == "100.64.0.7"
+        )
+
+    def test_untrusted_loopback_proxy_is_not_local(self):
+        # e.g. tailscale serve with trusted_proxies emptied
+        assert _resolve_client_ip("127.0.0.1", "100.64.0.7", set()) == "0.0.0.0"
+
+    def test_non_ip_forwarded_value_is_not_local(self):
+        assert _resolve_client_ip("127.0.0.1", "localhost", {"127.0.0.1"}) == "0.0.0.0"
 
     def test_none_direct_ip_returns_none(self):
         assert _resolve_client_ip(None, None, {"127.0.0.1", "::1"}) is None
